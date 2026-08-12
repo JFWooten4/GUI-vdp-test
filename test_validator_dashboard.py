@@ -91,6 +91,49 @@ class DashboardMetricsTests(unittest.TestCase):
         self.assertEqual(result["pending"], 7)
         self.assertEqual(result["applied_total"], 1000)
 
+    def test_log_observer_tracks_catchup_and_observation_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "stellar-core.cfg"
+            log = root / "stellar-core.log"
+            config.write_text("NODE_IS_VALIDATOR=false\nCATCHUP_COMPLETE=false\nCATCHUP_RECENT=64\n")
+            log.write_text(
+                "2026-08-12T14:00:00.000 GTEST [History INFO] Starting catchup with configuration:\n"
+                "2026-08-12T14:00:01.000 GTEST [History INFO] Catching up to ledger 63919231: downloading and verifying buckets: 18/36 (50%)\n"
+                "2026-08-12T14:00:02.000 GTEST [History ERROR] Failed to download ledger checkpoint from archive bad-one: retry\n"
+                "2026-08-12T14:00:03.000 GTEST [History INFO] Local ledger header 63919115 matches archive good-one\n"
+                "2026-08-12T14:00:04.000 GTEST [Ledger INFO] Changing state LM_CATCHING_UP_STATE -> LM_SYNCED_STATE\n"
+                "2026-08-12T14:00:05.000 GTEST [History INFO] Catchup finished\n"
+            )
+            settings = dashboard.Settings(core_log=log, core_config=config)
+            observer = dashboard.CoreLogObserver(settings)
+            core = {"state": "Synced!", "status_detail": "", "synced": True}
+            result = observer.collect(core, {"bucketlist_bytes": 100, "archive_bytes": 20})
+            again = observer.collect(core, {})
+        self.assertEqual(result["mode"], "Observation")
+        self.assertEqual(result["catchup_policy"], "Recent 64 ledgers")
+        self.assertEqual(result["phase"], "Following network")
+        self.assertEqual(result["catchup_runs"], 1)
+        self.assertEqual(again["catchup_runs"], 1)
+        self.assertEqual(result["archive_failures"], 1)
+        self.assertEqual(result["archive_successes"], 1)
+        self.assertTrue(result["last_finished"])
+
+    def test_log_observer_exposes_active_reconstruction_progress(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "stellar-core.cfg"
+            log = root / "stellar-core.log"
+            config.write_text("NODE_IS_VALIDATOR=false\nCATCHUP_COMPLETE=true\n")
+            log.write_text(
+                "2026-08-12T14:00:00.000 GTEST [History INFO] Catching up to ledger 1000: Applying buckets 75%. Currently on level 9\n"
+            )
+            observer = dashboard.CoreLogObserver(dashboard.Settings(core_log=log, core_config=config))
+            result = observer.collect({"state": "Catching up", "status_detail": "", "synced": False}, {})
+        self.assertEqual(result["phase"], "State reconstruction")
+        self.assertEqual(result["progress"], 75)
+        self.assertTrue(result["active"])
+
     def test_container_status_includes_restart_count(self):
         completed = mock.MagicMock(returncode=0, stdout='{"Status":"running","Running":true,"Error":""}|3\n', stderr="")
         with mock.patch("subprocess.run", return_value=completed):
@@ -102,6 +145,7 @@ class DashboardMetricsTests(unittest.TestCase):
     def test_collector_caches_slow_storage_metrics(self):
         settings = dashboard.Settings()
         collector = dashboard.SnapshotCollector(settings)
+        collector._log_observer.collect = mock.MagicMock(return_value={"phase": "Following network"})
         core = {"online": True, "state": "Synced!", "synced": True, "ledger": 9, "peers": 2, "error": None}
         process = {"running": True, "pid": 10, "command": "exporter", "error": None}
         batch = {"count": 1, "bytes": 10, "newest": 0, "error": None}

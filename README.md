@@ -6,6 +6,12 @@ with a readable view of Core sync, peer connections, transaction activity,
 node/quorum status, exporter progress, batch storage, container state, and disk
 capacity.
 
+The recovery observer makes Core's lifecycle visible: boot/join/catchup/synced
+state, checkpoint and bucket download stages, state reconstruction progress,
+buffered-ledger replay, history-archive fallback, and recent catchup completion.
+It also reads the local configuration to distinguish observation from validator
+mode and recent catchup from complete-history backfill.
+
 ![GTK 4](https://img.shields.io/badge/GTK-4-4a86cf)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)
 
@@ -51,6 +57,8 @@ sudo apt install python3-gi gir1.2-gtk-4.0
 | Core state, ledger, peers | `http://127.0.0.1:11626/info` |
 | Peer address, latency, uptime, version | `http://127.0.0.1:11626/peers` |
 | Transaction rate, queue, totals | `http://127.0.0.1:11626/metrics` |
+| Catchup, reconstruction, fallback timeline | `/mnt/core/stellar/logs/stellar-core.log` |
+| Observation and backfill policy | `/mnt/core/stellar/config/stellar-core.cfg` |
 | Native exporter | `/proc` match for `stellar-core-metadata-exporter` |
 | Native batches/checkpoint | `/mnt/rpc/stellar-processing/galexie-main-core` |
 | Legacy RPC batches | `/mnt/rpc/stellar-processing/galexie` |
@@ -69,7 +77,8 @@ VALIDATOR_EXPORTER_DIR=/mnt/rpc/stellar-processing/galexie-main-core \
 Available variables are `VALIDATOR_CORE_URL`, `VALIDATOR_GALEXIE_CONTAINER`,
 `VALIDATOR_STAGING_DIR`, `VALIDATOR_RPC_DIR`, `VALIDATOR_EXPORTER_DIR`,
 `VALIDATOR_CORE_DISK`, `VALIDATOR_RPC_DISK`, and
-`VALIDATOR_EXPORTER_PROCESS`.
+`VALIDATOR_EXPORTER_PROCESS`, `VALIDATOR_CORE_LOG`, and
+`VALIDATOR_CORE_CONFIG`.
 
 ## Tests
 
