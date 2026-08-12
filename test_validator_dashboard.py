@@ -13,6 +13,10 @@ class DashboardMetricsTests(unittest.TestCase):
         self.assertEqual(dashboard._human_bytes(0), "0 B")
         self.assertEqual(dashboard._human_bytes(1536), "1.5 KiB")
 
+    def test_human_duration(self):
+        self.assertEqual(dashboard._human_duration(90), "1m")
+        self.assertEqual(dashboard._human_duration(90061), "1d 1h")
+
     def test_walk_batches_counts_only_compressed_xdr(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -32,7 +36,11 @@ class DashboardMetricsTests(unittest.TestCase):
         self.assertEqual(result["last_ledger"], 123456)
 
     def test_core_status_normalizes_payload(self):
-        payload = json.dumps({"info": {"state": "Synced!", "ledger": {"num": 99}, "peers": {"authenticated_count": 6}}}).encode()
+        payload = json.dumps({"info": {
+            "state": "Synced!", "ledger": {"num": 99, "age": 2},
+            "peers": {"authenticated_count": 6}, "protocol_version": 27,
+            "quorum": {"node": "GTEST", "qset": {"phase": "EXTERNALIZE"}},
+        }}).encode()
         response = mock.MagicMock()
         response.__enter__.return_value = response
         response.__exit__.return_value = None
@@ -42,6 +50,46 @@ class DashboardMetricsTests(unittest.TestCase):
         self.assertTrue(result["synced"])
         self.assertEqual(result["ledger"], 99)
         self.assertEqual(result["peers"], 6)
+        self.assertEqual(result["node_id"], "GTEST")
+        self.assertEqual(result["protocol"], 27)
+
+    def test_peer_status_normalizes_directions(self):
+        payload = json.dumps({
+            "authenticated_peers": {
+                "inbound": [{"id": "GIN", "address": "10.0.0.1:1", "latency": 12, "elapsed": 80, "ver": "stellar-core 27", "flow_control": {"peer_capacity": 99}}],
+                "outbound": [{"id": "GOUT", "address": "10.0.0.2:2", "latency": 20, "elapsed": 90, "ver": "stellar-core 26"}],
+            },
+            "pending_peers": {"inbound": None, "outbound": ["10.0.0.3:3"]},
+        }).encode()
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = None
+        response.read.return_value = payload
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            result = dashboard._peer_status("http://example.test/info")
+        self.assertEqual(len(result["authenticated"]), 2)
+        self.assertEqual(result["authenticated"][0]["direction"], "inbound")
+        self.assertEqual(result["authenticated"][0]["capacity"], 99)
+        self.assertEqual(result["pending"], 1)
+
+    def test_transaction_status_selects_operational_metrics(self):
+        payload = json.dumps({"metrics": {
+            "overlay.flood.relevant-txs": {"1_min_rate": 42.5, "5_min_rate": 40.0},
+            "ledger.transaction.apply": {"count": 1000, "95%": 1.25},
+            "ledger.transaction.count": {"mean": 300.5, "100%": 450},
+            "overlay.recv-transaction.count": {"count": 1200},
+            "herder.pending-txs.age0": {"count": 4},
+            "herder.pending-soroban-txs.age1": {"count": 3},
+        }}).encode()
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = None
+        response.read.return_value = payload
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            result = dashboard._transaction_status("http://example.test/info")
+        self.assertEqual(result["rate_1m"], 42.5)
+        self.assertEqual(result["pending"], 7)
+        self.assertEqual(result["applied_total"], 1000)
 
     def test_container_status_includes_restart_count(self):
         completed = mock.MagicMock(returncode=0, stdout='{"Status":"running","Running":true,"Error":""}|3\n', stderr="")
@@ -60,6 +108,8 @@ class DashboardMetricsTests(unittest.TestCase):
         disk = {"path": "/tmp", "total": 100, "used": 1, "free": 99, "percent": 1, "error": None}
         with (
             mock.patch.object(dashboard, "_core_status", return_value=core),
+            mock.patch.object(dashboard, "_peer_status", return_value={"online": True}),
+            mock.patch.object(dashboard, "_transaction_status", return_value={"online": True}),
             mock.patch.object(dashboard, "_find_process", return_value=process),
             mock.patch.object(dashboard, "_checkpoint", return_value={"last_ledger": 8, "error": None}),
             mock.patch.object(dashboard, "_container_status", return_value={"found": True}) as container,

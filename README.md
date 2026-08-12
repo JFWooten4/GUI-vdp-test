@@ -2,8 +2,9 @@
 
 A low-overhead native desktop dashboard for a local Stellar validator and its
 LedgerCloseMeta processing workflow. It replaces the five-second `watch` command
-with a readable view of Core sync, peers, exporter progress, batch storage,
-container state, and disk capacity.
+with a readable view of Core sync, peer connections, transaction activity,
+node/quorum status, exporter progress, batch storage, container state, and disk
+capacity.
 
 ![GTK 4](https://img.shields.io/badge/GTK-4-4a86cf)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)
@@ -48,6 +49,8 @@ sudo apt install python3-gi gir1.2-gtk-4.0
 | Metric | Source |
 | --- | --- |
 | Core state, ledger, peers | `http://127.0.0.1:11626/info` |
+| Peer address, latency, uptime, version | `http://127.0.0.1:11626/peers` |
+| Transaction rate, queue, totals | `http://127.0.0.1:11626/metrics` |
 | Native exporter | `/proc` match for `stellar-core-metadata-exporter` |
 | Native batches/checkpoint | `/mnt/rpc/stellar-processing/galexie-main-core` |
 | Legacy RPC batches | `/mnt/rpc/stellar-processing/galexie` |
