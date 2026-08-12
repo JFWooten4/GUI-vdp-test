@@ -237,8 +237,6 @@ window { background: #0b1020; color: #e8ecf6; }
 .badge-good { background: #14392f; color: #53e6aa; }
 .badge-warn { background: #3b2d19; color: #ffc769; }
 .badge-bad { background: #3b1d2a; color: #ff8090; }
-.refresh { background: #3d6ef7; color: white; border-radius: 9px; padding: 8px 14px; font-weight: 700; }
-.refresh:hover { background: #5783fa; }
 progressbar trough { background: #202a42; border-radius: 999px; min-height: 8px; }
 progressbar progress { background: #5586ff; border-radius: 999px; min-height: 8px; }
 .divider { background: #25314d; min-height: 1px; }
@@ -299,8 +297,8 @@ class DashboardApp:
         shell.append(lower)
 
         self.window.present()
-        self._refresh()
-        self.GLib.timeout_add_seconds(REFRESH_SECONDS, self._refresh)
+        self._poll()
+        self.GLib.timeout_add_seconds(REFRESH_SECONDS, self._poll)
 
     def _header(self) -> Any:
         Gtk = self.Gtk
@@ -314,11 +312,6 @@ class DashboardApp:
         self.health_badge = self._label("CHECKING", "badge", "badge-warn", xalign=0.5)
         self.health_badge.set_valign(Gtk.Align.CENTER)
         row.append(self.health_badge)
-        button = Gtk.Button(label="Refresh")
-        button.add_css_class("refresh")
-        button.set_valign(Gtk.Align.CENTER)
-        button.connect("clicked", lambda *_: self._refresh())
-        row.append(button)
         return row
 
     def _metric_card(self, label: str) -> tuple[Any, Any, Any]:
@@ -422,11 +415,11 @@ class DashboardApp:
         label.add_css_class(f"badge-{level}")
         label.set_text(text.upper())
 
-    def _refresh(self) -> bool:
+    def _poll(self) -> bool:
         if self.polling:
             return True
         self.polling = True
-        self.updated.set_text("Refreshing live metrics…")
+        self.updated.set_text("Streaming live metrics…")
         future = self.pool.submit(self.collector.collect)
         future.add_done_callback(lambda item: self.GLib.idle_add(self._receive, item))
         return True
@@ -437,7 +430,7 @@ class DashboardApp:
             snapshot = future.result()
             self._render(snapshot)
         except Exception as exc:
-            self.updated.set_text(f"Refresh failed: {exc}")
+            self.updated.set_text(f"Stream update failed: {exc}")
             self._set_badge(self.health_badge, "Error", "bad")
         return False
 
