@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,17 @@ def _human_bytes(value: int) -> str:
     return f"{amount:.1f} PiB"
 
 
+def _human_duration(seconds: int) -> str:
+    days, remainder = divmod(max(seconds, 0), 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, _ = divmod(remainder, 60)
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
 def _walk_batches(root: Path) -> dict[str, Any]:
     count = 0
     total_bytes = 0
@@ -74,17 +86,106 @@ def _core_status(url: str) -> dict[str, Any]:
         info = payload.get("info", payload)
         ledger = info.get("ledger") or {}
         peers = info.get("peers") or {}
+        quorum = info.get("quorum") or {}
+        qset = quorum.get("qset") or {}
+        transitive = quorum.get("transitive") or {}
         state = str(info.get("state") or "Unknown")
         return {
             "online": True,
             "state": state,
             "synced": state.lower().startswith("synced"),
             "ledger": int(ledger.get("num") or 0),
+            "ledger_age": int(ledger.get("age") or 0),
+            "ledger_hash": str(ledger.get("hash") or ""),
             "peers": int(peers.get("authenticated_count") or 0),
+            "build": str(info.get("build") or "Unknown"),
+            "protocol": int(info.get("protocol_version") or 0),
+            "network": str(info.get("network") or "Unknown network"),
+            "started_on": str(info.get("startedOn") or ""),
+            "node_id": str(quorum.get("node") or "Unknown"),
+            "quorum_phase": str(qset.get("phase") or "Unknown"),
+            "quorum_lag_ms": int(qset.get("lag_ms") or 0),
+            "transitive_nodes": int(transitive.get("node_count") or 0),
+            "quorum_intersection": bool(transitive.get("intersection", False)),
             "error": None,
         }
     except Exception as exc:
-        return {"online": False, "state": "Unavailable", "synced": False, "ledger": 0, "peers": 0, "error": str(exc)}
+        return {
+            "online": False, "state": "Unavailable", "synced": False,
+            "ledger": 0, "ledger_age": 0, "ledger_hash": "", "peers": 0,
+            "build": "Unknown", "protocol": 0, "network": "Unknown network",
+            "started_on": "", "node_id": "Unknown", "quorum_phase": "Unknown",
+            "quorum_lag_ms": 0, "transitive_nodes": 0,
+            "quorum_intersection": False, "error": str(exc),
+        }
+
+
+def _core_endpoint(core_url: str, command: str) -> str:
+    parsed = urllib.parse.urlsplit(core_url)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"/{command.lstrip('/')}", "", ""))
+
+
+def _peer_status(core_url: str) -> dict[str, Any]:
+    try:
+        with urllib.request.urlopen(_core_endpoint(core_url, "peers"), timeout=2.5) as response:
+            payload = json.load(response)
+        authenticated = payload.get("authenticated_peers") or {}
+        normalized = []
+        for direction in ("inbound", "outbound"):
+            for peer in authenticated.get(direction) or []:
+                flow = peer.get("flow_control") or {}
+                normalized.append({
+                    "id": str(peer.get("id") or "Unknown"),
+                    "address": str(peer.get("address") or "Unknown"),
+                    "direction": direction,
+                    "latency_ms": int(peer.get("latency") or 0),
+                    "connected_seconds": int(peer.get("elapsed") or 0),
+                    "version": str(peer.get("ver") or "Unknown"),
+                    "capacity": int(flow.get("peer_capacity") or 0),
+                })
+        pending = payload.get("pending_peers") or {}
+        pending_count = sum(len(pending.get(direction) or []) for direction in ("inbound", "outbound"))
+        return {"online": True, "authenticated": normalized, "pending": pending_count, "error": None}
+    except Exception as exc:
+        return {"online": False, "authenticated": [], "pending": 0, "error": str(exc)}
+
+
+def _transaction_status(core_url: str) -> dict[str, Any]:
+    try:
+        with urllib.request.urlopen(_core_endpoint(core_url, "metrics"), timeout=2.5) as response:
+            payload = json.load(response)
+        metrics = payload.get("metrics") or {}
+
+        def metric(name: str) -> dict[str, Any]:
+            return metrics.get(name) or {}
+
+        pending = sum(
+            int(metric(f"herder.pending-{prefix}txs.age{age}").get("count") or 0)
+            for prefix in ("", "soroban-") for age in range(4)
+        )
+        applied = metric("ledger.transaction.apply")
+        ledger_transactions = metric("ledger.transaction.count")
+        relevant = metric("overlay.flood.relevant-txs")
+        received = metric("overlay.recv-transaction.count")
+        return {
+            "online": True,
+            "rate_1m": float(relevant.get("1_min_rate") or applied.get("1_min_rate") or 0),
+            "rate_5m": float(relevant.get("5_min_rate") or applied.get("5_min_rate") or 0),
+            "average_per_ledger": float(ledger_transactions.get("mean") or 0),
+            "last_ledger": int(ledger_transactions.get("100%") or 0),
+            "pending": pending,
+            "applied_total": int(applied.get("count") or 0),
+            "received_total": int(received.get("count") or 0),
+            "apply_p95_ms": float(applied.get("95%") or 0),
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "online": False, "rate_1m": 0.0, "rate_5m": 0.0,
+            "average_per_ledger": 0.0, "last_ledger": 0, "pending": 0,
+            "applied_total": 0, "received_total": 0, "apply_p95_ms": 0.0,
+            "error": str(exc),
+        }
 
 
 def _container_status(name: str) -> dict[str, Any]:
@@ -152,6 +253,8 @@ def collect_snapshot(settings: Settings | None = None) -> dict[str, Any]:
     settings = settings or Settings()
     started = time.monotonic()
     core = _core_status(settings.core_url)
+    peers = _peer_status(settings.core_url)
+    transactions = _transaction_status(settings.core_url)
     exporter = _find_process(settings.exporter_process)
     legacy = _container_status(settings.galexie_container)
     staging = _walk_batches(settings.staging_dir)
@@ -166,6 +269,8 @@ def collect_snapshot(settings: Settings | None = None) -> dict[str, Any]:
         "elapsed_ms": round((time.monotonic() - started) * 1000),
         "healthy": healthy,
         "core": core,
+        "peers": peers,
+        "transactions": transactions,
         "exporter": exporter,
         "legacy_galexie": legacy,
         "batches": {"staging": staging, "rpc": rpc, "exporter": output},
@@ -185,6 +290,8 @@ class SnapshotCollector:
     def collect(self) -> dict[str, Any]:
         started = time.monotonic()
         core = _core_status(self.settings.core_url)
+        peers = _peer_status(self.settings.core_url)
+        transactions = _transaction_status(self.settings.core_url)
         exporter = _find_process(self.settings.exporter_process)
         checkpoint = _checkpoint(self.settings.exporter_dir)
         now = time.monotonic()
@@ -211,6 +318,8 @@ class SnapshotCollector:
             "elapsed_ms": round((time.monotonic() - started) * 1000),
             "healthy": healthy,
             "core": core,
+            "peers": peers,
+            "transactions": transactions,
             "exporter": exporter,
             "checkpoint": checkpoint,
             **slow,
@@ -240,6 +349,9 @@ window { background: #0b1020; color: #e8ecf6; }
 progressbar trough { background: #202a42; border-radius: 999px; min-height: 8px; }
 progressbar progress { background: #5586ff; border-radius: 999px; min-height: 8px; }
 .divider { background: #25314d; min-height: 1px; }
+.table-head { color: #6f7f9f; font-size: 11px; font-weight: 800; letter-spacing: 0.7px; }
+.peer-id { color: #8cb2ff; font-weight: 750; }
+.mono { font-family: monospace; }
 """
 
 
@@ -295,6 +407,7 @@ class DashboardApp:
         lower.append(self._storage())
         lower.append(self._details())
         shell.append(lower)
+        shell.append(self._network())
 
         self.window.present()
         self._poll()
@@ -409,6 +522,86 @@ class DashboardApp:
             self.detail_labels[key] = value
         return card
 
+    def _network(self) -> Any:
+        Gtk = self.Gtk
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.add_css_class("card")
+
+        heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        heading.append(self._label("Network & node", "section-title"))
+        self.peer_badge = self._label("WAITING", "badge", "badge-warn", xalign=0.5)
+        self.peer_badge.set_halign(Gtk.Align.END)
+        self.peer_badge.set_hexpand(True)
+        heading.append(self.peer_badge)
+        card.append(heading)
+
+        summary = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True)
+        self.network_metrics = {}
+        for key, title in (
+            ("node", "Node identity"),
+            ("rate", "Transactions / sec"),
+            ("ledger_txs", "Average tx / ledger"),
+            ("pending", "Pending pool"),
+        ):
+            item, value, note = self._metric_card(title)
+            item.remove_css_class("card")
+            item.add_css_class("pipeline-card")
+            self.network_metrics[key] = (value, note)
+            summary.append(item)
+        card.append(summary)
+
+        self.node_summary = self._label("Collecting node details…", "muted")
+        card.append(self.node_summary)
+        card.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        self.peer_grid = Gtk.Grid(column_spacing=18, row_spacing=10)
+        self.peer_grid.set_hexpand(True)
+        card.append(self.peer_grid)
+        self._render_peer_grid([])
+        return card
+
+    def _grid_label(self, text: str, *classes: str, width: int = 0) -> Any:
+        label = self._label(text, *classes)
+        if width:
+            label.set_width_chars(width)
+            label.set_max_width_chars(width)
+        return label
+
+    def _render_peer_grid(self, peers: list[dict[str, Any]]) -> None:
+        child = self.peer_grid.get_first_child()
+        while child is not None:
+            following = child.get_next_sibling()
+            self.peer_grid.remove(child)
+            child = following
+
+        headers = (
+            ("PEER", 8), ("ADDRESS", 24), ("LINK", 9), ("LATENCY", 9),
+            ("UPTIME", 10), ("CORE VERSION", 14), ("CAPACITY", 9),
+        )
+        for column, (title, width) in enumerate(headers):
+            self.peer_grid.attach(self._grid_label(title, "table-head", width=width), column, 0, 1, 1)
+
+        if not peers:
+            empty = self._label("No authenticated peers reported", "muted")
+            self.peer_grid.attach(empty, 0, 1, len(headers), 1)
+            return
+
+        for row, peer in enumerate(peers[:24], start=1):
+            version = peer["version"].removeprefix("stellar-core ").split(" ", 1)[0]
+            values = (
+                (peer["id"], ("peer-id", "mono"), 8),
+                (peer["address"], ("mono",), 24),
+                (peer["direction"], ("muted",), 9),
+                (f"{peer['latency_ms']} ms", (), 9),
+                (_human_duration(peer["connected_seconds"]), (), 10),
+                (version, ("muted",), 14),
+                (str(peer["capacity"]), (), 9),
+            )
+            for column, (text, classes, width) in enumerate(values):
+                label = self._grid_label(str(text), *classes, width=width)
+                label.set_tooltip_text(str(text))
+                self.peer_grid.attach(label, column, row, 1, 1)
+
     def _set_badge(self, label: Any, text: str, level: str) -> None:
         for name in ("badge-good", "badge-warn", "badge-bad"):
             label.remove_css_class(name)
@@ -485,6 +678,30 @@ class DashboardApp:
         legacy_text = f"{legacy['status']}  ·  {legacy['restarts']} restarts" if legacy["found"] else "Not available"
         self.detail_labels["legacy"].set_text(legacy_text)
         self.detail_labels["poll"].set_text(f"{data['elapsed_ms']} ms / {REFRESH_SECONDS}s")
+
+        peers = data["peers"]
+        transactions = data["transactions"]
+        peer_count = len(peers["authenticated"])
+        self._set_badge(
+            self.peer_badge,
+            f"{peer_count} connected" if peers["online"] else "Unavailable",
+            "good" if peer_count else "bad",
+        )
+        self.network_metrics["node"][0].set_text(core["node_id"])
+        self.network_metrics["node"][1].set_text(f"Protocol {core['protocol']}  ·  {core['quorum_phase']}")
+        self.network_metrics["rate"][0].set_text(f"{transactions['rate_1m']:.1f}")
+        self.network_metrics["rate"][1].set_text(f"{transactions['rate_5m']:.1f} over 5 min")
+        self.network_metrics["ledger_txs"][0].set_text(f"{transactions['average_per_ledger']:.0f}")
+        self.network_metrics["ledger_txs"][1].set_text(f"{transactions['last_ledger']:,} recent maximum")
+        self.network_metrics["pending"][0].set_text(f"{transactions['pending']:,}")
+        self.network_metrics["pending"][1].set_text(f"{transactions['applied_total']:,} applied total")
+        intersection = "quorum intersection" if core["quorum_intersection"] else "intersection unchecked"
+        self.node_summary.set_text(
+            f"{core['build']}  ·  {core['transitive_nodes']} transitive nodes  ·  "
+            f"{core['quorum_lag_ms']} ms quorum lag  ·  {intersection}  ·  "
+            f"{peers['pending']} pending links"
+        )
+        self._render_peer_grid(peers["authenticated"])
 
 
 def main() -> int:
