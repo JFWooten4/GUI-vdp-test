@@ -10,6 +10,7 @@ import datetime as dt
 import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,8 @@ class Settings:
     core_disk: Path = Path(os.getenv("VALIDATOR_CORE_DISK", "/mnt/core"))
     rpc_disk: Path = Path(os.getenv("VALIDATOR_RPC_DISK", "/mnt/rpc"))
     exporter_process: str = os.getenv("VALIDATOR_EXPORTER_PROCESS", "stellar-core-metadata-exporter")
+    core_log: Path = Path(os.getenv("VALIDATOR_CORE_LOG", "/mnt/core/stellar/logs/stellar-core.log"))
+    core_config: Path = Path(os.getenv("VALIDATOR_CORE_CONFIG", "/mnt/core/stellar/config/stellar-core.cfg"))
 
 
 def _human_bytes(value: int) -> str:
@@ -90,9 +93,17 @@ def _core_status(url: str) -> dict[str, Any]:
         qset = quorum.get("qset") or {}
         transitive = quorum.get("transitive") or {}
         state = str(info.get("state") or "Unknown")
+        raw_status = info.get("status")
+        if isinstance(raw_status, list):
+            status_detail = " · ".join(str(item) for item in raw_status)
+        elif isinstance(raw_status, dict):
+            status_detail = json.dumps(raw_status, separators=(",", ":"))
+        else:
+            status_detail = str(raw_status or "")
         return {
             "online": True,
             "state": state,
+            "status_detail": status_detail,
             "synced": state.lower().startswith("synced"),
             "ledger": int(ledger.get("num") or 0),
             "ledger_age": int(ledger.get("age") or 0),
@@ -111,7 +122,7 @@ def _core_status(url: str) -> dict[str, Any]:
         }
     except Exception as exc:
         return {
-            "online": False, "state": "Unavailable", "synced": False,
+            "online": False, "state": "Unavailable", "status_detail": "", "synced": False,
             "ledger": 0, "ledger_age": 0, "ledger_hash": "", "peers": 0,
             "build": "Unknown", "protocol": 0, "network": "Unknown network",
             "started_on": "", "node_id": "Unknown", "quorum_phase": "Unknown",
@@ -167,6 +178,7 @@ def _transaction_status(core_url: str) -> dict[str, Any]:
         ledger_transactions = metric("ledger.transaction.count")
         relevant = metric("overlay.flood.relevant-txs")
         received = metric("overlay.recv-transaction.count")
+        catchup = metric("ledger.catchup.duration")
         return {
             "online": True,
             "rate_1m": float(relevant.get("1_min_rate") or applied.get("1_min_rate") or 0),
@@ -177,6 +189,13 @@ def _transaction_status(core_url: str) -> dict[str, Any]:
             "applied_total": int(applied.get("count") or 0),
             "received_total": int(received.get("count") or 0),
             "apply_p95_ms": float(applied.get("95%") or 0),
+            "ledger_age": int(metric("ledger.age.current-seconds").get("count") or 0),
+            "catchup_runs": int(catchup.get("count") or 0),
+            "catchup_mean_ms": float(catchup.get("mean") or 0),
+            "history_checks": int(metric("history.check.success").get("count") or 0),
+            "history_failures": int(metric("history.check.failure").get("count") or 0),
+            "bucketlist_bytes": int(metric("bucketlist.size.bytes").get("count") or 0),
+            "archive_bytes": int(metric("bucketlist-archive.size.bytes").get("count") or 0),
             "error": None,
         }
     except Exception as exc:
@@ -184,6 +203,9 @@ def _transaction_status(core_url: str) -> dict[str, Any]:
             "online": False, "rate_1m": 0.0, "rate_5m": 0.0,
             "average_per_ledger": 0.0, "last_ledger": 0, "pending": 0,
             "applied_total": 0, "received_total": 0, "apply_p95_ms": 0.0,
+            "ledger_age": 0, "catchup_runs": 0, "catchup_mean_ms": 0.0,
+            "history_checks": 0, "history_failures": 0,
+            "bucketlist_bytes": 0, "archive_bytes": 0,
             "error": str(exc),
         }
 
@@ -255,6 +277,7 @@ def collect_snapshot(settings: Settings | None = None) -> dict[str, Any]:
     core = _core_status(settings.core_url)
     peers = _peer_status(settings.core_url)
     transactions = _transaction_status(settings.core_url)
+    recovery = CoreLogObserver(settings).collect(core, transactions)
     exporter = _find_process(settings.exporter_process)
     legacy = _container_status(settings.galexie_container)
     staging = _walk_batches(settings.staging_dir)
@@ -271,12 +294,187 @@ def collect_snapshot(settings: Settings | None = None) -> dict[str, Any]:
         "core": core,
         "peers": peers,
         "transactions": transactions,
+        "recovery": recovery,
         "exporter": exporter,
         "legacy_galexie": legacy,
         "batches": {"staging": staging, "rpc": rpc, "exporter": output},
         "checkpoint": checkpoint,
         "disks": {"core": core_disk, "rpc": rpc_disk},
     }
+
+
+class CoreLogObserver:
+    """Incrementally summarize Core recovery phases from its read-only log."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._inode: int | None = None
+        self._position = 0
+        self._events: list[dict[str, str]] = []
+        self._stage = "Waiting for Core"
+        self._detail = ""
+        self._progress: int | None = None
+        self._target_ledger = 0
+        self._catchup_runs = 0
+        self._archive_failures = 0
+        self._archive_successes = 0
+        self._last_finished = ""
+
+    @staticmethod
+    def _config_value(text: str, name: str, default: str) -> str:
+        match = re.search(rf"^\s*{re.escape(name)}\s*=\s*([^#\r\n]+)", text, re.MULTILINE)
+        return match.group(1).strip().strip('"') if match else default
+
+    def _configuration(self) -> dict[str, Any]:
+        try:
+            text = self.settings.core_config.read_text(encoding="utf-8", errors="replace")
+            validator = self._config_value(text, "NODE_IS_VALIDATOR", "false").lower() == "true"
+            complete = self._config_value(text, "CATCHUP_COMPLETE", "false").lower() == "true"
+            recent = int(self._config_value(text, "CATCHUP_RECENT", "0") or 0)
+            return {
+                "mode": "Validator" if validator else "Observation",
+                "is_validator": validator,
+                "catchup_complete": complete,
+                "catchup_recent": recent,
+                "catchup_policy": "Complete history" if complete else f"Recent {recent:,} ledgers",
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "mode": "Unknown", "is_validator": False, "catchup_complete": False,
+                "catchup_recent": 0, "catchup_policy": "Unknown", "error": str(exc),
+            }
+
+    def _add_event(self, timestamp: str, kind: str, title: str, detail: str) -> None:
+        event = {"timestamp": timestamp, "kind": kind, "title": title, "detail": detail}
+        if self._events and self._events[-1]["title"] == title and self._events[-1]["detail"] == detail:
+            self._events[-1] = event
+        else:
+            self._events.append(event)
+            self._events = self._events[-12:]
+
+    def _parse_line(self, line: str) -> None:
+        if len(line) < 24:
+            return
+        timestamp = line[:23]
+        message = line.split("] ", 1)[-1].strip()
+
+        state_change = re.search(r"Changing state (\S+) -> (\S+)", message)
+        if state_change:
+            destination = state_change.group(2).removeprefix("LM_").removesuffix("_STATE").replace("_", " ").title()
+            self._add_event(timestamp, "state", "Core state changed", destination)
+
+        start = re.search(r"Starting catchup", message, re.IGNORECASE)
+        if start:
+            self._catchup_runs += 1
+            self._stage = "Catchup starting"
+            self._progress = 0
+            self._add_event(timestamp, "catchup", "Catchup started", "Waiting for checkpoint confirmation")
+
+        catchup = re.search(r"Catching up to ledger (\d+):\s*(.+)", message, re.IGNORECASE)
+        if catchup:
+            self._target_ledger = int(catchup.group(1))
+            detail = catchup.group(2)
+            lowered = detail.lower()
+            if "downloading state file" in lowered:
+                stage = "History state download"
+            elif "downloading ledger files" in lowered:
+                stage = "Ledger download"
+            elif "downloading and verifying buckets" in lowered:
+                stage = "Bucket verification"
+            elif "applying buckets" in lowered:
+                stage = "State reconstruction"
+            elif "applying buffered ledgers" in lowered:
+                stage = "Buffered ledger replay"
+            elif "applying" in lowered:
+                stage = "Ledger replay"
+            elif "verifying" in lowered:
+                stage = "History verification"
+            else:
+                stage = "Catchup"
+            percent_match = re.search(r"(\d+)%", detail)
+            progress = int(percent_match.group(1)) if percent_match else None
+            stage_changed = stage != self._stage
+            milestone = progress in {0, 25, 50, 75, 100} and progress != self._progress
+            self._stage, self._detail, self._progress = stage, detail, progress
+            if stage_changed or milestone:
+                note = f"Ledger {self._target_ledger:,}"
+                if progress is not None:
+                    note += f"  ·  {progress}%"
+                self._add_event(timestamp, "catchup", stage, note)
+
+        if "Catchup finished" in message:
+            self._stage = "Catchup complete"
+            self._detail = "Buffered ledgers applied; following the network"
+            self._progress = 100
+            self._last_finished = timestamp
+            self._add_event(timestamp, "success", "Catchup finished", f"Target ledger {self._target_ledger:,}")
+
+        if "Failed to download" in message and "archive" in message.lower():
+            self._archive_failures += 1
+            archive = re.search(r"from archive ([^:]+)", message)
+            name = archive.group(1) if archive else "history archive"
+            self._add_event(timestamp, "warning", "Archive fallback", f"{name} failed; Core tried another source")
+
+        if re.search(r"Local ledger header \d+ matches archive", message):
+            self._archive_successes += 1
+
+    def _read_updates(self) -> str | None:
+        try:
+            stat = self.settings.core_log.stat()
+            if self._inode != stat.st_ino or stat.st_size < self._position:
+                self._inode = stat.st_ino
+                self._position = 0
+            with self.settings.core_log.open("r", encoding="utf-8", errors="replace") as stream:
+                stream.seek(self._position)
+                line = stream.readline()
+                while line:
+                    self._parse_line(line)
+                    line = stream.readline()
+                self._position = stream.tell()
+            return None
+        except Exception as exc:
+            return str(exc)
+
+    def collect(self, core: dict[str, Any], metrics: dict[str, Any]) -> dict[str, Any]:
+        log_error = self._read_updates()
+        config = self._configuration()
+        state = core["state"]
+        lowered = f"{state} {core.get('status_detail', '')}".lower()
+        if "catch" in lowered:
+            phase = self._stage
+            active = True
+        elif "backfill" in lowered:
+            phase = "History backfill"
+            active = True
+        elif "reconstruct" in lowered or "appl" in lowered and "bucket" in lowered:
+            phase = "State reconstruction"
+            active = True
+        elif core["synced"]:
+            phase = "Following network"
+            active = False
+        else:
+            phase = state.rstrip("!")
+            active = False
+        progress = self._progress if active else (100 if core["synced"] else None)
+        return {
+            **config,
+            "phase": phase,
+            "active": active,
+            "detail": core.get("status_detail") or (self._detail if active else "Ledger stream is current"),
+            "progress": progress,
+            "target_ledger": self._target_ledger,
+            "catchup_runs": self._catchup_runs,
+            "last_finished": self._last_finished,
+            "archive_failures": self._archive_failures,
+            "archive_successes": self._archive_successes,
+            "history_checks": metrics.get("history_checks", 0),
+            "history_failures": metrics.get("history_failures", 0),
+            "bucketlist_bytes": metrics.get("bucketlist_bytes", 0),
+            "archive_bytes": metrics.get("archive_bytes", 0),
+            "events": list(reversed(self._events)),
+            "log_error": log_error,
+        }
 
 
 class SnapshotCollector:
@@ -286,12 +484,14 @@ class SnapshotCollector:
         self.settings = settings or Settings()
         self._slow_data: dict[str, Any] | None = None
         self._slow_at = 0.0
+        self._log_observer = CoreLogObserver(self.settings)
 
     def collect(self) -> dict[str, Any]:
         started = time.monotonic()
         core = _core_status(self.settings.core_url)
         peers = _peer_status(self.settings.core_url)
         transactions = _transaction_status(self.settings.core_url)
+        recovery = self._log_observer.collect(core, transactions)
         exporter = _find_process(self.settings.exporter_process)
         checkpoint = _checkpoint(self.settings.exporter_dir)
         now = time.monotonic()
@@ -320,6 +520,7 @@ class SnapshotCollector:
             "core": core,
             "peers": peers,
             "transactions": transactions,
+            "recovery": recovery,
             "exporter": exporter,
             "checkpoint": checkpoint,
             **slow,
@@ -352,6 +553,9 @@ progressbar progress { background: #5586ff; border-radius: 999px; min-height: 8p
 .table-head { color: #6f7f9f; font-size: 11px; font-weight: 800; letter-spacing: 0.7px; }
 .peer-id { color: #8cb2ff; font-weight: 750; }
 .mono { font-family: monospace; }
+.timeline-time { color: #647391; font-size: 11px; font-family: monospace; }
+.timeline-title { font-weight: 750; }
+.timeline-dot { color: #7ca8ff; font-size: 18px; }
 """
 
 
@@ -407,6 +611,7 @@ class DashboardApp:
         lower.append(self._storage())
         lower.append(self._details())
         shell.append(lower)
+        shell.append(self._recovery())
         shell.append(self._network())
 
         self.window.present()
@@ -560,6 +765,76 @@ class DashboardApp:
         self._render_peer_grid([])
         return card
 
+    def _recovery(self) -> Any:
+        Gtk = self.Gtk
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.add_css_class("card")
+
+        heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        heading.append(self._label("Core state & recovery", "section-title"))
+        self.recovery_badge = self._label("WAITING", "badge", "badge-warn", xalign=0.5)
+        self.recovery_badge.set_halign(Gtk.Align.END)
+        self.recovery_badge.set_hexpand(True)
+        heading.append(self.recovery_badge)
+        card.append(heading)
+
+        summary = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True)
+        self.recovery_metrics = {}
+        for key, title in (
+            ("phase", "Current phase"),
+            ("mode", "Node mode"),
+            ("policy", "Catchup policy"),
+            ("freshness", "Ledger freshness"),
+        ):
+            item, value, note = self._metric_card(title)
+            item.remove_css_class("card")
+            item.add_css_class("pipeline-card")
+            self.recovery_metrics[key] = (value, note)
+            summary.append(item)
+        card.append(summary)
+
+        self.recovery_progress = Gtk.ProgressBar(show_text=True)
+        self.recovery_progress.set_text("Waiting for state")
+        card.append(self.recovery_progress)
+        self.recovery_detail = self._label("Collecting Core status…", "muted")
+        card.append(self.recovery_detail)
+        self.recovery_counts = self._label("", "muted")
+        card.append(self.recovery_counts)
+        card.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        card.append(self._label("Recent recovery activity", "metric-label"))
+        self.recovery_events = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+        card.append(self.recovery_events)
+        return card
+
+    def _render_recovery_events(self, events: list[dict[str, str]]) -> None:
+        Gtk = self.Gtk
+        child = self.recovery_events.get_first_child()
+        while child is not None:
+            following = child.get_next_sibling()
+            self.recovery_events.remove(child)
+            child = following
+        if not events:
+            self.recovery_events.append(self._label("No recovery transitions found in the Core log", "muted"))
+            return
+        for event in events[:8]:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            dot = self._label("●", "timeline-dot")
+            if event["kind"] == "warning":
+                dot.remove_css_class("timeline-dot")
+                dot.add_css_class("warn")
+            elif event["kind"] == "success":
+                dot.remove_css_class("timeline-dot")
+                dot.add_css_class("good")
+            row.append(dot)
+            when = event["timestamp"].replace("T", " ")[5:19]
+            row.append(self._grid_label(when, "timeline-time", width=15))
+            title = self._grid_label(event["title"], "timeline-title", width=22)
+            row.append(title)
+            detail = self._label(event["detail"], "muted")
+            detail.set_hexpand(True)
+            row.append(detail)
+            self.recovery_events.append(row)
+
     def _grid_label(self, text: str, *classes: str, width: int = 0) -> Any:
         label = self._label(text, *classes)
         if width:
@@ -678,6 +953,35 @@ class DashboardApp:
         legacy_text = f"{legacy['status']}  ·  {legacy['restarts']} restarts" if legacy["found"] else "Not available"
         self.detail_labels["legacy"].set_text(legacy_text)
         self.detail_labels["poll"].set_text(f"{data['elapsed_ms']} ms / {REFRESH_SECONDS}s")
+
+        recovery = data["recovery"]
+        recovery_level = "warn" if recovery["active"] else ("good" if core["synced"] else "bad")
+        self._set_badge(self.recovery_badge, recovery["phase"], recovery_level)
+        self.recovery_metrics["phase"][0].set_text(recovery["phase"])
+        self.recovery_metrics["phase"][1].set_text(core["state"])
+        self.recovery_metrics["mode"][0].set_text(recovery["mode"])
+        self.recovery_metrics["mode"][1].set_text("Does not vote" if not recovery["is_validator"] else "Participates in SCP")
+        self.recovery_metrics["policy"][0].set_text(recovery["catchup_policy"])
+        policy_note = "Backfill disabled" if not recovery["catchup_complete"] else "Full history retained"
+        self.recovery_metrics["policy"][1].set_text(policy_note)
+        ledger_age = transactions.get("ledger_age", core["ledger_age"])
+        self.recovery_metrics["freshness"][0].set_text(f"{ledger_age}s")
+        self.recovery_metrics["freshness"][1].set_text("Current" if ledger_age < 15 else "Lagging")
+        progress = recovery["progress"]
+        if progress is None:
+            self.recovery_progress.set_fraction(0)
+            self.recovery_progress.set_text("Waiting for progress data")
+        else:
+            self.recovery_progress.set_fraction(min(max(progress / 100, 0), 1))
+            self.recovery_progress.set_text(f"{recovery['phase']}  ·  {progress}%")
+        self.recovery_detail.set_text(recovery["detail"])
+        last_finished = recovery["last_finished"].replace("T", " ")[:19] if recovery["last_finished"] else "not found in current log"
+        self.recovery_counts.set_text(
+            f"Catchup runs observed: {recovery['catchup_runs']}  ·  Last completion: {last_finished}  ·  "
+            f"Archive matches: {recovery['archive_successes']}  ·  Fallbacks: {recovery['archive_failures']}  ·  "
+            f"Bucket state: {_human_bytes(recovery['bucketlist_bytes'])} + {_human_bytes(recovery['archive_bytes'])} archive"
+        )
+        self._render_recovery_events(recovery["events"])
 
         peers = data["peers"]
         transactions = data["transactions"]
