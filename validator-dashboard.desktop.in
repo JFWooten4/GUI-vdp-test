@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Validator Dashboard
+Comment=Monitor Stellar Core and the metadata processing pipeline
+Exec=@APP_DIR@/run.sh
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=Stellar;Validator;Galexie;Monitor;
+StartupNotify=true
