@@ -15,6 +15,7 @@ container state, and disk capacity.
 - One background polling thread, sleeping between five-second refreshes.
 - Disk and batch-tree scans are cached for 30 seconds; live Core state stays fresh.
 - No database, telemetry, animation loop, or resident helper service.
+- Streaming starts automatically; there are no manual refresh controls.
 
 ## Run
 
