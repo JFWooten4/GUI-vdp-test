@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Galexie Import Observatory
+Comment=Watch the complete Stellar history import into Galexie
+Exec=@APP_DIR@/run-galexie-progress.sh
+Icon=view-statistics
+Terminal=false
+Categories=System;Monitor;
+Keywords=Stellar;Galexie;History;Import;Progress;
+StartupNotify=true
