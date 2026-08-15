@@ -32,6 +32,10 @@ class Settings:
     output = Path(os.getenv("GALEXIE_PROGRESS_OUTPUT", "/mnt/hubble/stellar-etl/raw-galexie"))
     archive_disk = Path(os.getenv("GALEXIE_PROGRESS_ARCHIVE_DISK", "/mnt/hubble"))
     scratch_disk = Path(os.getenv("GALEXIE_PROGRESS_SCRATCH_DISK", "/mnt/core"))
+    validator_config = Path(os.getenv(
+        "GALEXIE_PROGRESS_VALIDATOR_CONFIG",
+        "/mnt/core/stellar/galexie-hubble-captive/captive-core/stellar-core.conf",
+    ))
 
 
 def human_bytes(value: float) -> str:
@@ -91,6 +95,29 @@ def reverse_dns(address: str) -> str:
         return "No reverse DNS"
 
 
+def validator_identities(path: Path) -> dict[str, dict[str, str]]:
+    """Read the names and home domains Core uses to build its SCP quorum set."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    identities: dict[str, dict[str, str]] = {}
+    for block in re.split(r"(?m)^\s*\[\[VALIDATORS\]\]\s*$", text)[1:]:
+        values: dict[str, str] = {}
+        for key in ("PUBLIC_KEY", "NAME", "HOME_DOMAIN", "ADDRESS"):
+            match = re.search(rf'(?m)^\s*{key}\s*=\s*"([^"]*)"', block)
+            if match:
+                values[key] = match.group(1)
+        public_key = values.get("PUBLIC_KEY", "")
+        if public_key:
+            identities[public_key] = {
+                "name": values.get("NAME", "Published validator"),
+                "home_domain": values.get("HOME_DOMAIN", "Unknown"),
+                "validator_address": values.get("ADDRESS", ""),
+            }
+    return identities
+
+
 def container_state(container: str) -> dict[str, Any]:
     try:
         raw = run(["docker", "inspect", "--format", "{{json .State}}|{{.RestartCount}}", container])
@@ -124,14 +151,21 @@ def core_state(container: str) -> dict[str, Any]:
                 "network": "Unknown", "error": str(exc)}
 
 
-def peer_state(container: str) -> list[dict[str, Any]]:
+def peer_state(container: str, identities: dict[str, dict[str, str]] | None = None) -> list[dict[str, Any]]:
+    identities = identities or {}
     try:
-        payload = docker_json(container, "peers")
+        payload = docker_json(container, "peers?fullkeys=true")
         result = []
         authenticated = payload.get("authenticated_peers") or {}
         for direction in ("outbound", "inbound"):
             for peer in authenticated.get(direction) or []:
-                result.append({"id": str(peer.get("id") or "Unknown")[:8], "address": str(peer.get("address") or "Unknown"),
+                public_key = str(peer.get("id") or "Unknown")
+                identity = identities.get(public_key)
+                result.append({"id": public_key, "short_id": public_key[:8],
+                               "identity": identity["name"] if identity else "Unpublished peer",
+                               "home_domain": identity["home_domain"] if identity else "Not published",
+                               "role": "SCP validator" if identity else "Overlay connection",
+                               "address": str(peer.get("address") or "Unknown"),
                                "direction": direction, "latency": int(peer.get("latency") or 0),
                                "domain": reverse_dns(str(peer.get("address") or "Unknown")),
                                "version": str(peer.get("ver") or "Unknown").removeprefix("stellar-core ").split(" ", 1)[0]})
@@ -253,8 +287,12 @@ class Collector:
         target = max(core["target"], 1)
         progress = min(max((core["ledger"] - START_LEDGER) / (target - START_LEDGER), 0), 1)
         eta = (target - core["ledger"]) / ledger_rate if ledger_rate > 0 else 0
+        identities = validator_identities(self.settings.validator_config)
         return {"timestamp": now, "container": container, "core": core, "resources": resources,
-                "memory": system_memory(), "peers": peer_state(self.settings.container) if container["running"] else [],
+                "memory": system_memory(),
+                "peers": peer_state(self.settings.container, identities) if container["running"] else [],
+                "configured_validators": len(identities),
+                "validator_roster": [dict(public_key=key, **value) for key, value in identities.items()],
                 "ledger_rate": ledger_rate, "network_rate": network_rate, "progress": progress, "eta": eta, **(self.slow or {})}
 
 
@@ -320,7 +358,7 @@ class Dashboard:
         shell = self.box(spacing=16); shell.add_css_class("shell"); scroll.set_child(shell); self.window.set_child(scroll)
         shell.append(self.header()); shell.append(self.hero()); shell.append(self.metrics()); shell.append(self.pipeline())
         lower = self.box(False, 14, homogeneous=True); lower.append(self.resources()); lower.append(self.activity()); shell.append(lower)
-        shell.append(self.peers())
+        shell.append(self.peers()); shell.append(self.validators())
         self.window.present(); self.poll(); self.GLib.timeout_add_seconds(REFRESH_SECONDS, self.poll)
 
     def header(self) -> Any:
@@ -362,7 +400,14 @@ class Dashboard:
         card = self.box(spacing=10); card.add_css_class("card"); card.append(self.label("Recent signals", "section")); self.archives = self.label("Archives: waiting…", "cyan"); card.append(self.archives); self.event_box = self.box(spacing=8); card.append(self.event_box); return card
 
     def peers(self) -> Any:
-        card = self.box(spacing=10); card.add_css_class("card"); card.append(self.label("Captive Core peers", "section")); self.peer_summary = self.label("Waiting for peer data", "muted"); card.append(self.peer_summary); self.peer_grid = self.Gtk.Grid(column_spacing=24, row_spacing=8); card.append(self.peer_grid); return card
+        card = self.box(spacing=10); card.add_css_class("card"); card.append(self.label("Network connections & SCP identity", "section")); self.peer_summary = self.label("Waiting for peer data", "muted"); card.append(self.peer_summary); self.peer_explanation = self.label("Overlay peers transport data. Only a key listed in Core's quorum configuration is an identified SCP validator.", "dim"); card.append(self.peer_explanation); self.peer_grid = self.Gtk.Grid(column_spacing=20, row_spacing=8); card.append(self.peer_grid); return card
+
+    def validators(self) -> Any:
+        card = self.box(spacing=10); card.add_css_class("card")
+        card.append(self.label("Configured SCP validator roster", "section"))
+        card.append(self.label("These are the named validators Captive Core trusts for consensus; they are separate from whichever overlay peers currently carry network traffic.", "dim"))
+        self.validator_grid = self.Gtk.Grid(column_spacing=24, row_spacing=8); card.append(self.validator_grid)
+        return card
 
     def set_badge(self, text: str, good: bool) -> None:
         self.badge.set_text(text.upper()); self.badge.remove_css_class("pill-good"); self.badge.remove_css_class("pill-warn"); self.badge.add_css_class("pill-good" if good else "pill-warn")
@@ -413,11 +458,30 @@ class Dashboard:
         child = self.peer_grid.get_first_child()
         while child:
             following = child.get_next_sibling(); self.peer_grid.remove(child); child = following
-        self.peer_summary.set_text(f"{len(data['peers'])} authenticated · embedded Core · protocol {core['protocol']}")
-        for col, title in enumerate(("NODE", "IP ADDRESS", "DOMAIN (REVERSE DNS)", "DIRECTION", "LATENCY", "VERSION")): self.peer_grid.attach(self.label(title, "label"), col, 0, 1, 1)
+        validator_peers = sum(peer["role"] == "SCP validator" for peer in data["peers"])
+        self.peer_summary.set_text(
+            f"{len(data['peers'])} authenticated overlay connections · {validator_peers} match configured SCP validators · "
+            f"{data['configured_validators']} named validators in the quorum configuration"
+        )
+        for col, title in enumerate(("IDENTITY", "ROLE", "HOME DOMAIN", "IP ADDRESS", "HOST (PTR)", "VERSION")): self.peer_grid.attach(self.label(title, "label"), col, 0, 1, 1)
         for row, peer in enumerate(data["peers"][:12], 1):
-            for col, text in enumerate((peer["id"], peer["address"], peer["domain"], peer["direction"], f"{peer['latency']} ms", peer["version"])):
-                self.peer_grid.attach(self.label(str(text), "mono" if col < 2 else "muted"), col, row, 1, 1)
+            values = (peer["identity"], peer["role"], peer["home_domain"], peer["address"], peer["domain"], peer["version"])
+            for col, text in enumerate(values):
+                label = self.label(str(text), "mono" if col == 3 else "muted")
+                label.set_tooltip_text(f"Node key: {peer['id']}\nLatency: {peer['latency']} ms\nDirection: {peer['direction']}")
+                self.peer_grid.attach(label, col, row, 1, 1)
+        child = self.validator_grid.get_first_child()
+        while child:
+            following = child.get_next_sibling(); self.validator_grid.remove(child); child = following
+        for col, title in enumerate(("VALIDATOR", "HOME DOMAIN / ORGANIZATION", "VALIDATOR ENDPOINT", "NODE KEY")):
+            self.validator_grid.attach(self.label(title, "label"), col, 0, 1, 1)
+        roster = sorted(data["validator_roster"], key=lambda item: (item["home_domain"], item["name"]))
+        for row, validator in enumerate(roster, 1):
+            values = (validator["name"], validator["home_domain"], validator["validator_address"], validator["public_key"][:12] + "…")
+            for col, text in enumerate(values):
+                label = self.label(str(text), "mono" if col in (2, 3) else "muted")
+                label.set_tooltip_text(f"Full node key: {validator['public_key']}")
+                self.validator_grid.attach(label, col, row, 1, 1)
 
     def run(self, argv: list[str]) -> int:
         return self.app.run(argv)
