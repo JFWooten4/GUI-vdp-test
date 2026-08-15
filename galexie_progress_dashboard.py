@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,20 @@ def docker_json(container: str, endpoint: str) -> dict[str, Any]:
     return json.loads(text)
 
 
+@lru_cache(maxsize=128)
+def reverse_dns(address: str) -> str:
+    """Return a peer's PTR hostname without repeating DNS work every refresh."""
+    if address.startswith("["):
+        ip = address[1:].split("]", 1)[0]
+    else:
+        ip = address.rsplit(":", 1)[0]
+    try:
+        fields = run(["getent", "hosts", ip], timeout=1.5).split()
+        return fields[1].rstrip(".") if len(fields) > 1 else "No reverse DNS"
+    except Exception:
+        return "No reverse DNS"
+
+
 def container_state(container: str) -> dict[str, Any]:
     try:
         raw = run(["docker", "inspect", "--format", "{{json .State}}|{{.RestartCount}}", container])
@@ -118,6 +133,7 @@ def peer_state(container: str) -> list[dict[str, Any]]:
             for peer in authenticated.get(direction) or []:
                 result.append({"id": str(peer.get("id") or "Unknown")[:8], "address": str(peer.get("address") or "Unknown"),
                                "direction": direction, "latency": int(peer.get("latency") or 0),
+                               "domain": reverse_dns(str(peer.get("address") or "Unknown")),
                                "version": str(peer.get("ver") or "Unknown").removeprefix("stellar-core ").split(" ", 1)[0]})
         return result
     except Exception:
@@ -398,9 +414,9 @@ class Dashboard:
         while child:
             following = child.get_next_sibling(); self.peer_grid.remove(child); child = following
         self.peer_summary.set_text(f"{len(data['peers'])} authenticated · embedded Core · protocol {core['protocol']}")
-        for col, title in enumerate(("NODE", "ADDRESS", "DIRECTION", "LATENCY", "VERSION")): self.peer_grid.attach(self.label(title, "label"), col, 0, 1, 1)
+        for col, title in enumerate(("NODE", "IP ADDRESS", "DOMAIN (REVERSE DNS)", "DIRECTION", "LATENCY", "VERSION")): self.peer_grid.attach(self.label(title, "label"), col, 0, 1, 1)
         for row, peer in enumerate(data["peers"][:12], 1):
-            for col, text in enumerate((peer["id"], peer["address"], peer["direction"], f"{peer['latency']} ms", peer["version"])):
+            for col, text in enumerate((peer["id"], peer["address"], peer["domain"], peer["direction"], f"{peer['latency']} ms", peer["version"])):
                 self.peer_grid.attach(self.label(str(text), "mono" if col < 2 else "muted"), col, row, 1, 1)
 
     def run(self, argv: list[str]) -> int:

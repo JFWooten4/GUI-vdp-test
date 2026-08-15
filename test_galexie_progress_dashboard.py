@@ -40,6 +40,20 @@ class GalexieProgressTests(unittest.TestCase):
         self.assertEqual(result["archives"], ["SDF 1"])
         self.assertEqual(result["events"][0]["kind"], "write")
 
+    def test_reverse_dns_resolves_peer_ip_and_is_cached(self):
+        dashboard.reverse_dns.cache_clear()
+        with mock.patch.object(dashboard, "run", return_value="34.228.228.38 ec2.example.test\n") as command:
+            first = dashboard.reverse_dns("34.228.228.38:11625")
+            second = dashboard.reverse_dns("34.228.228.38:11625")
+        self.assertEqual(first, "ec2.example.test")
+        self.assertEqual(second, first)
+        command.assert_called_once_with(["getent", "hosts", "34.228.228.38"], timeout=1.5)
+
+    def test_reverse_dns_handles_missing_ptr_record(self):
+        dashboard.reverse_dns.cache_clear()
+        with mock.patch.object(dashboard, "run", side_effect=RuntimeError("not found")):
+            self.assertEqual(dashboard.reverse_dns("192.0.2.10:11625"), "No reverse DNS")
+
 
 if __name__ == "__main__":
     unittest.main()
