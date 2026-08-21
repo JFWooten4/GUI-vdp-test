@@ -6,12 +6,14 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
 from functools import lru_cache
@@ -36,6 +38,11 @@ class Settings:
         "GALEXIE_PROGRESS_VALIDATOR_CONFIG",
         "/mnt/core/stellar/galexie-hubble-captive/captive-core/stellar-core.conf",
     ))
+    runtime_state = Path(os.getenv(
+        "GALEXIE_PROGRESS_RUNTIME_STATE",
+        str(Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state"))
+            / "galexie-progress" / "runtime.json"),
+    ))
 
 
 def human_bytes(value: float) -> str:
@@ -58,6 +65,113 @@ def human_duration(seconds: float) -> str:
     if hours:
         return f"{hours}h {minutes}m"
     return f"{minutes}m"
+
+
+def elapsed_counter(seconds: float) -> str:
+    """Format a runtime as a clock that remains useful for long imports."""
+    total = max(int(seconds), 0)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    clock = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{days}d {clock}" if days else clock
+
+
+def docker_timestamp(value: Any) -> float | None:
+    text = str(value or "")
+    if not text or text.startswith("0001-"):
+        return None
+    try:
+        return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def container_runtime(state: dict[str, Any], now: float) -> float:
+    """Return the current container run's elapsed seconds from Docker timestamps."""
+    started = docker_timestamp(state.get("started"))
+    if started is None:
+        return 0.0
+    finished = docker_timestamp(state.get("finished"))
+    endpoint = now if state.get("running") or finished is None else finished
+    return max(endpoint - started, 0.0)
+
+
+class RuntimeStore:
+    """Persist cumulative container sessions safely across GUI and import crashes."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock_path = path.with_suffix(path.suffix + ".lock")
+
+    def update(self, state: dict[str, Any], now: float) -> float:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            data = self._read()
+            sessions = data.setdefault("sessions", {})
+            changed = not self.path.exists()
+            started = docker_timestamp(state.get("started"))
+            if started is not None:
+                key = str(state["started"])
+                finished = docker_timestamp(state.get("finished"))
+                if state.get("running"):
+                    endpoint = now
+                elif finished is not None:
+                    endpoint = finished
+                else:
+                    endpoint = started
+                previous = sessions.get(key, {})
+                end = max(float(previous.get("end", started)), endpoint, started)
+                record = {"started": started, "end": end}
+                if previous != record:
+                    sessions[key] = record
+                    changed = True
+            total = sum(
+                max(float(session.get("end", 0)) - float(session.get("started", 0)), 0)
+                for session in sessions.values() if isinstance(session, dict)
+            )
+            if changed:
+                data["version"] = 1
+                data["updated_at"] = now
+                self._write(data)
+            return total
+
+    def _read(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("sessions", {}), dict):
+                return {"sessions": {}}
+            valid = {}
+            for key, session in data.get("sessions", {}).items():
+                if not isinstance(session, dict):
+                    continue
+                try:
+                    valid[str(key)] = {"started": float(session["started"]), "end": float(session["end"])}
+                except (KeyError, TypeError, ValueError):
+                    continue
+            data["sessions"] = valid
+            return data
+        except (OSError, ValueError):
+            return {"sessions": {}}
+
+    def _write(self, data: dict[str, Any]) -> None:
+        temp_name = ""
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.path.parent,
+                                             prefix="runtime-", suffix=".tmp", delete=False) as temp:
+                json.dump(data, temp, indent=2, sort_keys=True)
+                temp.write("\n")
+                temp.flush()
+                os.fsync(temp.fileno())
+                temp_name = temp.name
+            os.replace(temp_name, self.path)
+        finally:
+            if temp_name:
+                try:
+                    os.unlink(temp_name)
+                except FileNotFoundError:
+                    pass
 
 
 def parse_size(text: str) -> float:
@@ -124,9 +238,11 @@ def container_state(container: str) -> dict[str, Any]:
         state_text, restarts = raw.strip().rsplit("|", 1)
         state = json.loads(state_text)
         return {"running": bool(state.get("Running")), "status": state.get("Status", "unknown"),
-                "started": state.get("StartedAt", ""), "restarts": int(restarts), "error": state.get("Error") or None}
+                "started": state.get("StartedAt", ""), "finished": state.get("FinishedAt", ""),
+                "restarts": int(restarts), "error": state.get("Error") or None}
     except Exception as exc:
-        return {"running": False, "status": "unavailable", "started": "", "restarts": 0, "error": str(exc)}
+        return {"running": False, "status": "unavailable", "started": "", "finished": "",
+                "restarts": 0, "error": str(exc)}
 
 
 def core_state(container: str) -> dict[str, Any]:
@@ -267,6 +383,7 @@ class Collector:
         self.samples: deque[tuple[float, int, float]] = deque(maxlen=36)
         self.slow: dict[str, Any] | None = None
         self.slow_at = 0.0
+        self.runtime = RuntimeStore(self.settings.runtime_state)
 
     def collect(self) -> dict[str, Any]:
         now = time.time()
@@ -288,7 +405,9 @@ class Collector:
         progress = min(max((core["ledger"] - START_LEDGER) / (target - START_LEDGER), 0), 1)
         eta = (target - core["ledger"]) / ledger_rate if ledger_rate > 0 else 0
         identities = validator_identities(self.settings.validator_config)
-        return {"timestamp": now, "container": container, "core": core, "resources": resources,
+        return {"timestamp": now, "elapsed": self.runtime.update(container, now),
+                "session_elapsed": container_runtime(container, now),
+                "container": container, "core": core, "resources": resources,
                 "memory": system_memory(),
                 "peers": peer_state(self.settings.container, identities) if container["running"] else [],
                 "configured_validators": len(identities),
@@ -371,7 +490,7 @@ class Dashboard:
     def hero(self) -> Any:
         card = self.box(spacing=12); card.add_css_class("hero")
         top = self.box(False, 12); left = self.box(spacing=2, hexpand=True); left.append(self.label("JOURNEY THROUGH STELLAR HISTORY", "label")); self.current = self.label("—", "mega"); left.append(self.current); self.range = self.label("Ledger 2 → target", "muted"); left.append(self.range); top.append(left)
-        right = self.box(spacing=2); self.percent = self.label("—", "mega", "cyan", xalign=1); right.append(self.percent); self.eta = self.label("ETA calculating", "muted", xalign=1); right.append(self.eta); top.append(right); card.append(top)
+        right = self.box(spacing=2); self.percent = self.label("—", "mega", "cyan", xalign=1); right.append(self.percent); self.eta = self.label("ETA calculating", "muted", xalign=1); right.append(self.eta); self.elapsed = self.label("Total elapsed · 00:00:00", "blue", "mono", xalign=1); right.append(self.elapsed); top.append(right); card.append(top)
         self.bar = self.Gtk.ProgressBar(show_text=False); card.append(self.bar); self.detail = self.label("Waiting for Core status", "blue"); card.append(self.detail)
         return card
 
@@ -430,6 +549,11 @@ class Dashboard:
         self.current.set_text(f"{core['ledger']:,}"); self.range.set_text(f"LEDGER {START_LEDGER:,}  →  {core['target']:,}")
         self.percent.set_text(f"{data['progress'] * 100:.2f}%"); self.bar.set_fraction(data["progress"])
         self.eta.set_text(f"Estimated remaining · {human_duration(data['eta'])}" if data["ledger_rate"] else "ETA · measuring live speed")
+        elapsed_label = "Total elapsed" if container["running"] else "Accumulated runtime"
+        self.elapsed.set_text(
+            f"{elapsed_label} · {elapsed_counter(data['elapsed'])}  ·  "
+            f"current run {elapsed_counter(data['session_elapsed'])}"
+        )
         self.detail.set_text(core["detail"] or core["error"] or core["state"])
         self.metric["rate"][0].set_text(f"{data['ledger_rate']:,.0f}/s" if data["ledger_rate"] else "measuring")
         self.metric["rate"][1].set_text("rolling rate since dashboard opened")
