@@ -12,6 +12,12 @@ buffered-ledger replay, history-archive fallback, and recent catchup completion.
 It also reads the local configuration to distinguish observation from validator
 mode and recent catchup from complete-history backfill.
 
+The companion **Galexie Import Observatory** focuses on the running full-history
+job. It shows exact ledger progress, live replay velocity and ETA, checkpoint and
+64-ledger file counts, archive traffic, Captive Core peers, RAM/swap, container
+CPU and I/O, and both archive-disk and SSD-scratch capacity. It is read-only and
+does not start, stop, or reconfigure the import.
+
 ![GTK 4](https://img.shields.io/badge/GTK-4-4a86cf)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)
 
@@ -30,12 +36,14 @@ On Ubuntu, GTK 4 and PyGObject are normally already present:
 
 ```bash
 ./run.sh
+./run-galexie-progress.sh
 ```
 
 For a terminal-friendly diagnostic snapshot:
 
 ```bash
 ./run.sh --once
+./run-galexie-progress.sh --once
 ```
 
 To add the dashboard to the desktop application menu:
